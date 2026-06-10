@@ -1,97 +1,85 @@
 # cief-mvp-repro
 
-Minimal reproduction for **Vercel Pro support case `#0115k5O4XYVaZrnY`** — POST routes silently hang on Next.js 15.5.18 + Vercel (sin1, nodejs runtime).
+⚠️ **UPDATE (2026-06-10):** This minimal repro **does NOT reproduce the hang**, even after stacking the suspect ingredients. The negative result is itself informative — see "What we learned" below.
 
-## Symptom
+For Vercel Pro support case **`#0115k5O4XYVaZrnY`** — POST routes silently hang on the **production project `cief-mvp`** (Next.js 15.5.18 + Vercel sin1, nodejs runtime).
 
-On the affected deployment, POST to `/api/inbound/1688` hangs indefinitely:
-- TLS handshake completes
-- Body uploads (curl `-v` confirms full upload)
-- Server **never responds** — client times out after 10–30s with `HTTP 000, 0 bytes received`
-- `vercel logs` shows **ZERO entries** for the hanging requests
-- HEAD on the same route **also hangs** (rules out body-consumption theories)
-- `maxDuration = 30` is **not being enforced** (per Vercel Support telemetry; eventually returns 504 after much longer than 30s)
+## Production project where the hang DOES occur
 
-The control route `/api/img` — identical config, no shared-lib imports — returns 200 fast on both GET and POST.
+- **Project**: `harrywong8621s-projects/cief-mvp` (Project ID `prj_NP2xRqGH7wi7ySRhNLxOxoNvnTsu`)
+- **Latest hanging deployment**: `dpl_FPQDiy5hKFiEi1q65gSdT7j7xtk8` (or `cief-34gh8sjux-harrywong8621s-projects.vercel.app`)
+- **Alias**: https://cief-mvp.vercel.app
+- **Vercel Support Code Visibility**: enabled (please look directly)
 
-## Two routes only
+## Symptoms recap (from main case)
+
+- POST to `/api/inbound/1688`, `/api/cart/add`, `/api/admin/orders/[id]/status`, `/api/orders/create` etc. hang indefinitely (HTTP 000, 0 bytes received after 10–30s curl timeout)
+- `vercel logs` shows **zero entries** for the hanging requests → handler never invoked
+- **HEAD requests also hang** → rules out body-consumption theories
+- `maxDuration = 30` is **not enforced** (per Nick Vigier's internal telemetry)
+- Persists across full project delete + rebuild from scratch with fresh env vars
+
+## This repro's structure
 
 ```
-src/app/api/img/route.ts            # ✅ works fast (no shared imports)
-src/app/api/inbound/1688/route.ts   # ❌ hangs (imports processWebhookEvent)
+src/app/api/img/route.ts            # working control — POST 200 fast
+src/app/api/inbound/1688/route.ts   # in production this hangs; here it works fine
+src/lib/webhooks/process.ts         # imports supabase + node:crypto + 1688-handlers
+src/lib/webhooks/1688-handlers.ts   # imports supabase
+src/lib/supabase/server.ts          # supabase service client
+src/middleware.ts                   # next-intl middleware (matcher excludes /api)
+src/app/[locale]/{page,layout}.tsx  # next-intl locale page
+src/lib/ai-stub.ts                  # forces openai + zod into bundle
+package.json                        # mirrors cief-mvp's deps
+vercel.json                         # regions: ["sin1"]
 ```
 
-Both routes:
-- `export const runtime = "nodejs"`
-- `export const preferredRegion = "sin1"`
-- Deploy to sin1 region (`vercel.json`)
-
-Only difference: `/api/inbound/1688` imports `@/lib/webhooks/process` which transitively imports `@supabase/supabase-js` and `node:crypto`.
-
-## How to reproduce
+## Test commands
 
 ```bash
-# 1. Clone + install
-git clone https://github.com/Harrywong8621/cief-mvp-repro.git
-cd cief-mvp-repro
-npm install
+# Repro deployment alias: https://cief-mvp-repro.vercel.app
 
-# 2. Set env vars (any Supabase project URL works — the route doesn't need
-#    a working DB; the insert will fail with table-not-found but the function
-#    should still respond)
-cp .env.example .env.local
-# Edit .env.local with any Supabase URL + secret key
+# Both return 200 fast (~1s) here — but the equivalent in cief-mvp hangs forever:
+curl -sS -w "\nHTTP %{http_code} t=%{time_total}s\n" --max-time 8 \
+  -X POST https://cief-mvp-repro.vercel.app/api/img -d 'hi'
 
-# 3. Deploy to Vercel (sin1 region forced by vercel.json)
-vercel --prod
-
-# 4. Test
-ALIAS=<your-deployment-alias>
-
-# Control — should return 200 fast (~0.5s)
-curl -sS -w "\nHTTP %{http_code} t=%{time_total}s\n" \
-  --max-time 5 -X POST https://$ALIAS/api/img
-
-# The hang — times out
-curl -sS -w "\nHTTP %{http_code} t=%{time_total}s\n" \
-  --max-time 12 -X POST https://$ALIAS/api/inbound/1688 \
+curl -sS -w "\nHTTP %{http_code} t=%{time_total}s\n" --max-time 12 \
+  -X POST https://cief-mvp-repro.vercel.app/api/inbound/1688 \
   -H "content-type: application/json" \
   -d '{"eventId":"test","eventType":"X"}'
+
+# vs in cief-mvp (hangs):
+curl -sS -w "\nHTTP %{http_code} t=%{time_total}s\n" --max-time 12 \
+  -X POST https://cief-mvp.vercel.app/api/inbound/1688 \
+  -H "content-type: application/json" \
+  -d '{"eventId":"test","eventType":"X"}'
+# → HTTP 000 t=12s
 ```
 
-## What's been ruled out
+## What we learned (negative results)
 
-- ✗ Middleware body consumption — HEAD also hangs (no body), and the affected project has no middleware on /api/*
-- ✗ Project state corruption — original project (`cief-mvp`) was deleted and rebuilt; behavior persists
-- ✗ Env vars missing — pages render fine, GETs work, control POST works
-- ✗ Vercel Deployment Protection — `ssoProtection: None`
-- ✗ Rate limiting / WAF — sat idle 2.5h, behavior unchanged
-- ✗ Cold start — repeated POSTs all hang identically
-- ✗ Bundle size — all functions reported at 252–258 B in build manifest
-- ✗ `dynamic = "force-dynamic"` — tested both with and without
-- ✗ `NextResponse` vs native `Response` — same hang either way
-- ✗ Path-based blocking — bit-identical clone at `/api/inbound2` also hangs
+The bug is **NOT** caused by any of:
+- `@supabase/supabase-js` / `@supabase/ssr` imports — repro has them, no hang
+- `node:crypto` (`createHash`, `createHmac`) — repro uses them, no hang
+- Default vs named imports of `node:crypto` — tested both, neither matters
+- `processWebhookEvent` / `handle1688Event` logic — bit-identical code here works
+- `next-intl` middleware + plugin — present here, no hang
+- `[locale]` dynamic page + locale routing — present here, no hang
+- `openai` package + `zod` in bundle — present here, no hang
+- `vercel.json` `regions: ["sin1"]` — same in both
+- `runtime = "nodejs"` + `preferredRegion = "sin1"` on the route — same in both
+- `maxDuration = 30` — same in both
+- Body consumption by middleware — HEAD also hangs in cief-mvp
 
-## Vercel CS notes (from case)
+## Inferred cause
 
-> "Requests to the hanging routes are being dispatched to the function infrastructure, but the function handler is never reached — which is consistent with the zero runtime log entries. I also confirmed that the configured `maxDuration` of 30s is not being enforced on these invocations."  
-> — Nick Vigier, Vercel Support, 2026-06-09
+Whatever triggers the hang is **specific to the `cief-mvp` Vercel project** itself — likely some Vercel-side state (build cache, function bundle, AWS Lambda image pinned to a poisoned state) that **did NOT clear when we deleted + rebuilt the project** with the same name.
 
-Escalated to Vercel Engineering. This minimal repro is provided per their request.
-
-## Production project (for engineering reference)
-
-Full project where the hang originally surfaced:
-- Project: `cief-mvp` (slug `harrywong8621s-projects/cief-mvp`)
-- Project ID: `prj_NP2xRqGH7wi7ySRhNLxOxoNvnTsu`
-- Latest hanging deployment: `dpl_FPQDiy5hKFiEi1q65gSdT7j7xtk8`
-- Alias: https://cief-mvp.vercel.app
-- Vercel Support Code Visibility: **enabled** on that project
+Recommendation: please have engineering inspect the **AWS-side Lambda init logs for `dpl_FPQDiy5hKFiEi1q65gSdT7j7xtk8` directly**. Source Code Visibility is enabled on that project so they can compare the function bundle to this repro's bundle.
 
 ## Stack
 
 - Next.js 15.5.18 (App Router)
 - React 19
-- Node.js runtime (`runtime = "nodejs"`)
-- Region: sin1
-- Vercel tier: Pro (upgraded specifically to escalate this)
+- nodejs runtime, sin1 region
+- Pro plan
