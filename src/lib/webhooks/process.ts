@@ -53,3 +53,6 @@ export async function processWebhookEvent(input: {
     summary: insertErr ? `insert err: ${insertErr.message}; handler: ${result.summary}` : result.summary,
   };
 }
+
+// Force OpenAI + zod into bundle (mimic production import graph)
+import "@/lib/ai-stub";
